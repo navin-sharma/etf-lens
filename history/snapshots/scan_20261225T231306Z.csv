@@ -1,0 +1,2 @@
+snapshot_id,ticker,yf_ticker,name,isin,currency,sleeve,last_close,usd_chf,price_chf,discovered_via,updated_utc,target_weight,target_chf,est_shares
+20261225T231306Z,CHSPI,CHSPI.SW,iShares Core SPI ETF (CH),,CHF,Swiss Home Bias,180.08,,180.08,iShares Core SPI ETF,2026-12-25T23:13:06.689876+00:00,1.0,50000.0,277.6544
