@@ -1,5 +1,23 @@
 [
   {
+    "snapshot_id": "20261225T230453Z",
+    "event": "scan",
+    "created_utc": "2026-12-25T23:04:53.779159+00:00",
+    "file": "history/snapshots/scan_20261225T230453Z.csv",
+    "public_file": "history/snapshots/scan_20261225T230453Z.csv",
+    "sha256": "a458247b15a11363a4b4a0b31c15abacf81ebbb1d26d394dcc2c62b8f31a48a4",
+    "row_count": 1,
+    "portfolio_chf": 50000.0,
+    "queries_used": [
+      "SPXS SIX UCITS ETF",
+      "MSCI World ex USA UCITS ETF SIX",
+      "MSCI EM IMI UCITS ETF SIX",
+      "SPI ETF SIX CHF",
+      "iShares Core SPI ETF",
+      "Invesco S&P 500 UCITS ETF"
+    ]
+  },
+  {
     "snapshot_id": "20261225T230447Z",
     "event": "scan",
     "created_utc": "2026-12-25T23:04:47.013913+00:00",
