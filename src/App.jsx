@@ -1,40 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
 
-const PORTFOLIO_CORE = [
-  {
-    ticker: "SPXS",
-    name: "Invesco S&P 500 UCITS ETF Acc (SIX, USD)",
-    isin: "IE00B3YCGJ38",
-    category: "US Large Cap (Swap / 0% WHT)",
-    targetChf: 30000,
-    targetPct: 60,
-  },
-  {
-    ticker: "XUSE",
-    name: "iShares MSCI World ex-USA UCITS ETF (SIX, USD)",
-    isin: "IE000R4ZNTN3",
-    category: "Developed Markets ex-US",
-    targetChf: 10000,
-    targetPct: 20,
-  },
-  {
-    ticker: "EIMI",
-    name: "iShares Core MSCI EM IMI UCITS ETF (SIX, USD)",
-    isin: "IE00BKM4GZ66",
-    category: "Emerging Markets",
-    targetChf: 5000,
-    targetPct: 10,
-  },
-  {
-    ticker: "CHSPI",
-    name: "iShares Core SPI ETF (SIX, CHF)",
-    isin: "CH0237935652",
-    category: "Swiss Home Bias",
-    targetChf: 5000,
-    targetPct: 10,
-  },
-];
-
 function parseCsv(text) {
   const lines = text
     .split(/\r?\n/)
@@ -52,27 +17,54 @@ function parseCsv(text) {
   });
 }
 
+function downloadText(filename, content, mime = "text/csv;charset=utf-8") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 export default function App() {
   const [totalChf, setTotalChf] = useState(50000);
   const [rows, setRows] = useState([]);
+  const [historyIndex, setHistoryIndex] = useState([]);
+  const [activeSnapshot, setActiveSnapshot] = useState("latest");
   const [filter, setFilter] = useState("");
-  const [status, setStatus] = useState("Showing core SIX/SWX targets");
+  const [status, setStatus] = useState("Discovering latest snapshot...");
+
+  const base = import.meta.env.BASE_URL || "/";
+
+  const loadSnapshotFile = async (relativePath, label, snapId) => {
+    const res = await fetch(`${base}${relativePath}?t=${Date.now()}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const csvText = await res.text();
+    const parsed = parseCsv(csvText);
+    setRows(parsed);
+    setActiveSnapshot(snapId);
+    setStatus(`${label} (${parsed.length} ETFs)`);
+  };
 
   useEffect(() => {
-    const base = import.meta.env.BASE_URL || "/";
-    fetch(`${base}etf_scan_latest.csv`)
-      .then((res) => (res.ok ? res.text() : Promise.reject(new Error("No CSV"))))
-      .then((csvText) => {
-        const parsed = parseCsv(csvText);
-        if (parsed.length > 0) {
-          setRows(parsed);
-          setStatus(`Loaded ${parsed.length} rows from etf_scan_latest.csv`);
+    (async () => {
+      try {
+        const idxRes = await fetch(`${base}history/index.json?t=${Date.now()}`);
+        if (idxRes.ok) {
+          const idx = await idxRes.json();
+          if (Array.isArray(idx)) setHistoryIndex(idx);
         }
-      })
-      .catch(() => {
-        // Keep core fallback when CSV hasn't been generated yet
-      });
-  }, []);
+      } catch {
+        // Ignore missing index on first run
+      }
+      try {
+        await loadSnapshotFile("etf_scan_latest.csv", "Active snapshot", "latest");
+      } catch {
+        setStatus("No snapshot found yet — run ETF Scan and Deploy to discover ETFs.");
+      }
+    })();
+  }, [base]);
 
   const handleFileUpload = (e) => {
     const file = e.target.files?.[0];
@@ -81,27 +73,31 @@ export default function App() {
     reader.onload = () => {
       const parsed = parseCsv(String(reader.result || ""));
       setRows(parsed);
-      setStatus(`Imported ${parsed.length} rows from ${file.name}`);
+      setActiveSnapshot(file.name);
+      setStatus(`Loaded local file ${file.name} (${parsed.length} ETFs)`);
     };
     reader.readAsText(file);
   };
 
-  const filteredCore = useMemo(() => {
+  const restoreCommand = useMemo(() => {
+    if (!activeSnapshot || activeSnapshot === "latest") return "";
+    const cleanId = activeSnapshot.replace(/^scan_/, "").replace(/\.csv$/, "");
+    return `python3 etf_scanner.py --restore ${cleanId} && git add -A && git commit -m "restore: ${cleanId}" && git push`;
+  }, [activeSnapshot]);
+
+  const filteredRows = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return PORTFOLIO_CORE;
-    return PORTFOLIO_CORE.filter(
-      (item) =>
-        item.ticker.toLowerCase().includes(q) ||
-        item.name.toLowerCase().includes(q) ||
-        item.category.toLowerCase().includes(q)
+    if (!q) return rows;
+    return rows.filter((r) =>
+      Object.values(r).some((v) => String(v).toLowerCase().includes(q))
     );
-  }, [filter]);
+  }, [rows, filter]);
 
   return (
     <main
       style={{
         fontFamily: "system-ui, -apple-system, sans-serif",
-        maxWidth: 960,
+        maxWidth: 1160,
         margin: "32px auto",
         padding: "0 16px",
         color: "#111827",
@@ -110,9 +106,11 @@ export default function App() {
       <header style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 28 }}>ETF Lens</h1>
-          <p style={{ margin: "4px 0 0", color: "#4b5563" }}>{status}</p>
+          <p style={{ margin: "4px 0 0", color: "#4b5563" }}>
+            {status} · Snapshot: <strong>{activeSnapshot}</strong>
+          </p>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <label style={{ fontSize: 14 }}>
             Portfolio (CHF):{" "}
             <input
@@ -122,6 +120,32 @@ export default function App() {
               style={{ width: 110, padding: "6px 8px" }}
             />
           </label>
+          <select
+            value={activeSnapshot}
+            onChange={async (e) => {
+              const val = e.target.value;
+              if (val === "latest") {
+                await loadSnapshotFile("etf_scan_latest.csv", "Active snapshot", "latest");
+                return;
+              }
+              const item = historyIndex.find((h) => h.snapshot_id === val);
+              if (item?.public_file || item?.file) {
+                await loadSnapshotFile(
+                  item.public_file || item.file,
+                  `Point-in-time ${item.created_utc || val}`,
+                  val
+                );
+              }
+            }}
+            style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid #d1d5db" }}
+          >
+            <option value="latest">Latest (Active)</option>
+            {historyIndex.map((h) => (
+              <option key={`${h.snapshot_id}-${h.event}`} value={h.snapshot_id}>
+                {h.snapshot_id} ({h.event || "scan"})
+              </option>
+            ))}
+          </select>
           <label
             style={{
               padding: "6px 12px",
@@ -137,10 +161,39 @@ export default function App() {
         </div>
       </header>
 
+      {restoreCommand && (
+        <section
+          style={{
+            marginTop: 14,
+            padding: 12,
+            background: "#fffbeb",
+            border: "1px solid #f59e0b",
+            borderRadius: 8,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ fontSize: 13 }}>
+            Viewing historical snapshot <strong>{activeSnapshot}</strong>. Restore to repo &amp; Pages:
+            <code style={{ display: "block", marginTop: 4 }}>{restoreCommand}</code>
+          </div>
+          <button
+            type="button"
+            onClick={() => downloadText(`restore_${activeSnapshot}.json`, JSON.stringify(rows, null, 2), "application/json")}
+            style={{ padding: "6px 12px", borderRadius: 6, border: "1px solid #b45309", cursor: "pointer" }}
+          >
+            Export Snapshot JSON
+          </button>
+        </section>
+      )}
+
       <div style={{ marginTop: 16 }}>
         <input
           type="search"
-          placeholder="Filter by ticker, ISIN, or sleeve..."
+          placeholder="Filter discovered ETFs by ticker, name, sleeve, or query..."
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           style={{ width: "100%", padding: "8px 12px", borderRadius: 6, border: "1px solid #d1d5db" }}
@@ -151,38 +204,49 @@ export default function App() {
         <thead>
           <tr style={{ borderBottom: "2px solid #e5e7eb", textAlign: "left" }}>
             <th style={{ padding: 8 }}>Ticker</th>
-            <th style={{ padding: 8 }}>Instrument</th>
+            <th style={{ padding: 8 }}>Discovered ETF</th>
             <th style={{ padding: 8 }}>Sleeve</th>
-            <th style={{ padding: 8, textAlign: "right" }}>Target %</th>
+            <th style={{ padding: 8, textAlign: "right" }}>Weight</th>
             <th style={{ padding: 8, textAlign: "right" }}>Target CHF</th>
+            <th style={{ padding: 8, textAlign: "right" }}>Last Close</th>
+            <th style={{ padding: 8, textAlign: "right" }}>CHF Price</th>
+            <th style={{ padding: 8, textAlign: "right" }}>Est. Shares</th>
           </tr>
         </thead>
         <tbody>
-          {filteredCore.map((item) => (
-            <tr key={item.ticker} style={{ borderBottom: "1px solid #f3f4f6" }}>
-              <td style={{ padding: 8, fontWeight: 600 }}>{item.ticker}</td>
-              <td style={{ padding: 8 }}>
-                {item.name}
-                <div style={{ fontSize: 12, color: "#6b7280" }}>{item.isin}</div>
-              </td>
-              <td style={{ padding: 8 }}>{item.category}</td>
-              <td style={{ padding: 8, textAlign: "right" }}>{item.targetPct}%</td>
-              <td style={{ padding: 8, textAlign: "right" }}>
-                CHF {Math.round((totalChf * item.targetPct) / 100).toLocaleString()}
-              </td>
-            </tr>
-          ))}
+          {filteredRows.map((r, i) => {
+            const weight = Number(r.target_weight) || 0;
+            const targetChf = totalChf * weight;
+            const priceChf = Number(r.price_chf);
+            const estShares =
+              Number.isFinite(priceChf) && priceChf > 0
+                ? (targetChf / priceChf).toFixed(2)
+                : r.est_shares || "—";
+
+            return (
+              <tr key={`${r.yf_ticker || r.ticker}-${i}`} style={{ borderBottom: "1px solid #f3f4f6" }}>
+                <td style={{ padding: 8, fontWeight: 600 }}>{r.ticker}</td>
+                <td style={{ padding: 8 }}>
+                  {r.name}
+                  <div style={{ fontSize: 12, color: "#6b7280" }}>
+                    {r.yf_ticker} · via "{r.discovered_via}"
+                  </div>
+                </td>
+                <td style={{ padding: 8 }}>{r.sleeve}</td>
+                <td style={{ padding: 8, textAlign: "right" }}>{(weight * 100).toFixed(1)}%</td>
+                <td style={{ padding: 8, textAlign: "right" }}>CHF {Math.round(targetChf).toLocaleString()}</td>
+                <td style={{ padding: 8, textAlign: "right" }}>
+                  {r.last_close ? `${r.last_close} ${r.currency || ""}`.trim() : "—"}
+                </td>
+                <td style={{ padding: 8, textAlign: "right" }}>
+                  {r.price_chf ? Number(r.price_chf).toFixed(2) : "—"}
+                </td>
+                <td style={{ padding: 8, textAlign: "right" }}>{estShares}</td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
-
-      {rows.length > 0 && (
-        <section style={{ marginTop: 28 }}>
-          <h2 style={{ fontSize: 18 }}>Latest Scanner Rows ({rows.length})</h2>
-          <pre style={{ background: "#f9fafb", padding: 12, borderRadius: 6, overflowX: "auto" }}>
-            {JSON.stringify(rows.slice(0, 10), null, 2)}
-          </pre>
-        </section>
-      )}
     </main>
   );
 }
