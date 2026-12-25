@@ -1,0 +1,61 @@
+name: ETF Scan and Deploy
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "30 21 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run ETF scanner if present
+        run: |
+          if [ -f etf_scanner.py ]; then
+            python -m pip install --upgrade pip
+            pip install yfinance pandas
+            python etf_scanner.py || true
+            mkdir -p public
+            if [ -f etf_scan_latest.csv ]; then
+              cp etf_scan_latest.csv public/etf_scan_latest.csv
+            fi
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
