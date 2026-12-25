@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "portfolio_chf": 50000,
+  "venue": {
+    "allowed_suffixes": [".SW"],
+    "allowed_exchange_markers": ["EBS", "SWX", "SIX"],
+    "require_etf_quote_type": true,
+    "normalize_suffix": ".SW"
+  },
+  "limits": {
+    "quotes_per_query": 15,
+    "max_per_sleeve": 2,
+    "max_total": 12,
+    "request_timeout_sec": 10
+  },
+  "queries": [
+    "UCITS ETF S&P 500 accumulating",
+    "UCITS ETF MSCI World ex USA",
+    "UCITS ETF MSCI Emerging Markets IMI",
+    "UCITS ETF Swiss Performance Index SPI"
+  ],
+  "sleeves": [
+    {
+      "key": "us_core",
+      "sleeve": "US Large Cap (Swap / 0% WHT)",
+      "pattern": "\\b(s&p\\s*500|us large|usa large)\\b",
+      "weight": 0.60,
+      "currency": "USD",
+      "preferred_structure": "accumulating"
+    },
+    {
+      "key": "intl_ex_us",
+      "sleeve": "Developed Markets ex-US",
+      "pattern": "\\b(ex-?us|ex-?usa|developed ex|world ex)\\b",
+      "weight": 0.20,
+      "currency": "USD",
+      "preferred_structure": "accumulating"
+    },
+    {
+      "key": "emerging",
+      "sleeve": "Emerging Markets",
+      "pattern": "\\b(emerging|em imi|msci em)\\b",
+      "weight": 0.10,
+      "currency": "USD",
+      "preferred_structure": "accumulating"
+    },
+    {
+      "key": "swiss",
+      "sleeve": "Swiss Home Bias",
+      "pattern": "\\b(spi|swiss performance|smi|swiss equity)\\b",
+      "weight": 0.10,
+      "currency": "CHF",
+      "preferred_structure": "any"
+    }
+  ],
+  "exclusions": {
+    "name_patterns": [
+      "\\bleveraged\\b",
+      "\\b[23]x\\b",
+      "-?[23]x\\b",
+      "\\binverse\\b",
+      "\\bshort\\b",
+      "\\bhedged\\s+(eur|gbp|chf)\\b",
+      "\\b(bond|bonds|treasury|sovereign|corporate\\s+debt)\\b",
+      "\\bmoney\\s+market\\b",
+      "\\bdistributing\\b"
+    ],
+    "symbol_patterns": [
+      "SHORT",
+      "INV"
+    ]
+  },
+  "fx": {
+    "base_currency": "CHF",
+    "usd_chf_pair": "USDCHF=X",
+    "history_period": "5d"
+  }
+}
