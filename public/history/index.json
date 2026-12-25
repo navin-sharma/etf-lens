@@ -1,5 +1,14 @@
 [
   {
+    "snapshot_id": "20261225T230704Z",
+    "restored_from": "20261225T230514Z",
+    "event": "restore",
+    "created_utc": "2026-12-25T23:07:04.001742+00:00",
+    "file": "history/snapshots/scan_20261225T230514Z.csv",
+    "public_file": "history/snapshots/scan_20261225T230514Z.csv",
+    "sha256": "8c6081e02f495b5f3220557fd0faf864fbbd87e3fd57e0a202d4db5b5e04793f"
+  },
+  {
     "snapshot_id": "20261225T230514Z",
     "event": "scan",
     "created_utc": "2026-12-25T23:05:14.753705+00:00",
