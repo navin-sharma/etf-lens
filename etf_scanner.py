@@ -9,6 +9,7 @@ import hashlib
 import json
 import shutil
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -94,7 +95,32 @@ def load_criteria() -> dict[str, Any]:
     return DEFAULT_CRITERIA
 
 
+SEARCH_CACHE_PATH = HISTORY_DIR / ".search_cache.json"
+SEARCH_CACHE_TTL_SEC = 86400
+
+def _load_search_cache() -> dict[str, Any]:
+    if not SEARCH_CACHE_PATH.exists():
+        return {}
+    try:
+        data = json.loads(SEARCH_CACHE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_search_cache(cache: dict[str, Any]) -> None:
+    try:
+        SEARCH_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SEARCH_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
 def yahoo_search(query: str, quotes_count: int = 15) -> list[dict[str, Any]]:
+    cache = _load_search_cache()
+    key = f"{query}::{quotes_count}"
+    cached = cache.get(key)
+    if isinstance(cached, dict) and (time.time() - float(cached.get("ts", 0))) < SEARCH_CACHE_TTL_SEC:
+        return cached.get("quotes") or []
+
     encoded = urllib.parse.quote(query)
     urls = [
         f"https://query1.finance.yahoo.com/v1/finance/search?q={encoded}&quotesCount={quotes_count}&newsCount=0",
@@ -104,19 +130,27 @@ def yahoo_search(query: str, quotes_count: int = 15) -> list[dict[str, Any]]:
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
         "Accept": "application/json",
     }
-    for attempt in range(2):
-        for url in urls:
-            try:
-                req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    quotes = payload.get("quotes") or []
-                    if quotes:
-                        return quotes
-            except Exception as exc:
-                print(f"[debug] search retry={attempt} failed for '{query}': {exc}")
-        time.sleep(0.8 * (attempt + 1))
-    return []
+    for attempt in range(3):
+        url = urls[attempt % len(urls)]
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                quotes = payload.get("quotes") or []
+                cache[key] = {"ts": time.time(), "quotes": quotes}
+                _save_search_cache(cache)
+                return quotes
+        except urllib.error.HTTPError as exc:
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            wait = float(retry_after) if (retry_after and retry_after.isdigit()) else (2.5 * (2 ** attempt))
+            print(f"[debug] search attempt={attempt} failed for '{query}': HTTP {exc.code}; sleeping {wait:.1f}s")
+            if exc.code == 429 and attempt == 2:
+                break
+            time.sleep(wait)
+        except Exception as exc:
+            print(f"[debug] search attempt={attempt} failed for '{query}': {exc}")
+            time.sleep(1.5 * (attempt + 1))
+    return cached.get("quotes") if isinstance(cached, dict) else []
 
 
 def is_eligible(quote: dict[str, Any], suffix: str, exchanges: set[str], exclude_patterns: list[str]) -> bool:
