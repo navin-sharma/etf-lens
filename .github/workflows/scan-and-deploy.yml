@@ -9,13 +9,21 @@ on:
       - "etf_scan_latest.csv"
       - "public/etf_scan_latest.csv"
   schedule:
-    - cron: "30 21 * * 1-5"
+    - cron: "0 18 * * 1-5"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "scan or restore"
+        required: false
+        default: "scan"
       restore_snapshot:
-        description: "Optional snapshot ID (e.g. 20261226T000000Z) to restore instead of scanning"
+        description: "Snapshot ID to restore (used when mode=restore)"
         required: false
         default: ""
+      portfolio_chf:
+        description: "Portfolio size in CHF"
+        required: false
+        default: "50000"
 
 permissions:
   contents: write
@@ -29,11 +37,14 @@ concurrency:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: main
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -42,12 +53,11 @@ jobs:
 
       - name: Run ETF discovery or point-in-time restore
         run: |
-          python -m pip install --upgrade pip
-          pip install yfinance pandas
-          if [ -n "${{ inputs.restore_snapshot }}" ]; then
+          pip install --quiet yfinance pandas
+          if [ "${{ inputs.mode }}" = "restore" ] && [ -n "${{ inputs.restore_snapshot }}" ]; then
             python etf_scanner.py --restore "${{ inputs.restore_snapshot }}"
           else
-            python etf_scanner.py --portfolio-chf 50000
+            python etf_scanner.py --portfolio-chf "${{ inputs.portfolio_chf || '50000' }}"
           fi
 
       - name: Commit snapshot history & latest CSV
@@ -55,24 +65,22 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add history/ public/history/ etf_scan_latest.csv public/etf_scan_latest.csv
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(history): persist ETF snapshot & manifest [skip ci]"
-            git push
+          if git diff --cached --quiet; then
+            echo "No snapshot changes to commit."
+          else
+            git commit -m "chore(data): update ETF discovery snapshot [skip ci]"
+            git pull --rebase origin main
+            git push origin main
           fi
 
       - name: Setup Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          cache: "npm"
+          node-version: "20"
 
       - name: Install and build
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+          npm ci || npm install
           npm run build
 
       - name: Upload Pages artifact
@@ -83,3 +91,4 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
