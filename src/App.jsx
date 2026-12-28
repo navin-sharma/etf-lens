@@ -1,252 +1,597 @@
-import React, { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  dispatchWorkflow,
+  getSavedToken,
+  saveToken,
+  waitForLatestRun,
+} from "./githubDispatch";
+
+function parseCsvLine(line) {
+  const result = [];
+  let current = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      result.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  result.push(current);
+  return result;
+}
 
 function parseCsv(text) {
   const lines = text
     .split(/\r?\n/)
-    .map((l) => l.trim())
+    .map((l) => l.trimEnd())
     .filter(Boolean);
   if (lines.length < 2) return [];
-  const headers = lines[0].split(",").map((h) => h.trim().toLowerCase());
+
+  const headers = parseCsvLine(lines[0]).map((h) => h.trim());
   return lines.slice(1).map((line) => {
-    const cols = line.split(",").map((c) => c.trim());
+    const values = parseCsvLine(line);
     const row = {};
-    headers.forEach((h, i) => {
-      row[h] = cols[i] ?? "";
+    headers.forEach((h, idx) => {
+      row[h] = values[idx] !== undefined ? values[idx].trim() : "";
     });
     return row;
   });
 }
 
-function downloadText(filename, content, mime = "text/csv;charset=utf-8") {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
+function formatNum(value, decimals = 2) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return n.toLocaleString("en-CH", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+}
+
+function formatPct(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return `${(n * 100).toFixed(1)}%`;
 }
 
 export default function App() {
-  const [totalChf, setTotalChf] = useState(50000);
+  const [history, setHistory] = useState([]);
+  const [selectedSnapshot, setSelectedSnapshot] = useState("latest");
   const [rows, setRows] = useState([]);
-  const [historyIndex, setHistoryIndex] = useState([]);
-  const [activeSnapshot, setActiveSnapshot] = useState("latest");
-  const [filter, setFilter] = useState("");
-  const [status, setStatus] = useState("Discovering latest snapshot...");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [portfolioChf, setPortfolioChf] = useState(50000);
 
-  const base = import.meta.env.BASE_URL || "/";
+  // GitHub Actions dispatch state
+  const [tokenInput, setTokenInput] = useState(() => getSavedToken());
+  const [tokenSaved, setTokenSaved] = useState(() => Boolean(getSavedToken()));
+  const [showTokenPanel, setShowTokenPanel] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionStatus, setActionStatus] = useState("");
+  const [actionUrl, setActionUrl] = useState("");
 
-  const loadSnapshotFile = async (relativePath, label, snapId) => {
-    const res = await fetch(`${base}${relativePath}?t=${Date.now()}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const csvText = await res.text();
-    const parsed = parseCsv(csvText);
-    setRows(parsed);
-    setActiveSnapshot(snapId);
-    setStatus(`${label} (${parsed.length} ETFs)`);
-  };
+  const loadData = useCallback(async (snapshotId = "latest") => {
+    setLoading(true);
+    setError("");
+    try {
+      const bust = `?t=${Date.now()}`;
+      const idxRes = await fetch(`./history/index.json${bust}`);
+      let idxData = [];
+      if (idxRes.ok) {
+        const parsed = await idxRes.json();
+        if (Array.isArray(parsed)) idxData = parsed;
+      }
+      setHistory(idxData);
+
+      let csvPath = `./etf_scan_latest.csv${bust}`;
+      if (snapshotId !== "latest") {
+        const entry = idxData.find((item) => item.snapshot_id === snapshotId);
+        if (entry?.public_file) {
+          csvPath = `./${entry.public_file.replace(/^\.?\//, "")}${bust}`;
+        } else if (entry?.file) {
+          csvPath = `./${entry.file.replace(/^\.?\//, "")}${bust}`;
+        } else {
+          csvPath = `./history/snapshots/scan_${snapshotId}.csv${bust}`;
+        }
+      }
+
+      const csvRes = await fetch(csvPath);
+      if (!csvRes.ok) {
+        throw new Error(`Could not load CSV (${csvRes.status}) from ${csvPath}`);
+      }
+      const csvText = await csvRes.text();
+      setRows(parseCsv(csvText));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setRows([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const idxRes = await fetch(`${base}history/index.json?t=${Date.now()}`);
-        if (idxRes.ok) {
-          const idx = await idxRes.json();
-          if (Array.isArray(idx)) setHistoryIndex(idx);
-        }
-      } catch {
-        // Ignore missing index on first run
-      }
-      try {
-        await loadSnapshotFile("etf_scan_latest.csv", "Active snapshot", "latest");
-      } catch {
-        setStatus("No snapshot found yet — run ETF Scan and Deploy to discover ETFs.");
-      }
-    })();
-  }, [base]);
+    loadData(selectedSnapshot);
+  }, [loadData, selectedSnapshot]);
 
-  const handleFileUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const parsed = parseCsv(String(reader.result || ""));
-      setRows(parsed);
-      setActiveSnapshot(file.name);
-      setStatus(`Loaded local file ${file.name} (${parsed.length} ETFs)`);
-    };
-    reader.readAsText(file);
+  const sleeveSummary = useMemo(() => {
+    const map = new Map();
+    for (const r of rows) {
+      const sleeve = r.sleeve || "Unclassified";
+      const weight = Number(r.target_weight) || 0;
+      const targetChf = Number(r.target_chf) || 0;
+      const prev = map.get(sleeve) || { sleeve, weight: 0, targetChf: 0, count: 0 };
+      map.set(sleeve, {
+        sleeve,
+        weight: prev.weight + weight,
+        targetChf: prev.targetChf + targetChf,
+        count: prev.count + 1,
+      });
+    }
+    return Array.from(map.values()).sort((a, b) => b.weight - a.weight);
+  }, [rows]);
+
+  const totals = useMemo(() => {
+    const totalChf = rows.reduce((sum, r) => sum + (Number(r.target_chf) || 0), 0);
+    const totalWeight = rows.reduce((sum, r) => sum + (Number(r.target_weight) || 0), 0);
+    const updatedUtc = rows[0]?.updated_utc || "";
+    const activeSnapshotId = rows[0]?.snapshot_id || "";
+    return { totalChf, totalWeight, updatedUtc, activeSnapshotId };
+  }, [rows]);
+
+  const handleSaveToken = () => {
+    saveToken(tokenInput);
+    const exists = Boolean(tokenInput.trim());
+    setTokenSaved(exists);
+    setActionStatus(exists ? "GitHub PAT saved locally in browser storage." : "GitHub PAT cleared.");
   };
 
-  const restoreCommand = useMemo(() => {
-    if (!activeSnapshot || activeSnapshot === "latest") return "";
-    const cleanId = activeSnapshot.replace(/^scan_/, "").replace(/\.csv$/, "");
-    return `python3 etf_scanner.py --restore ${cleanId} && git add -A && git commit -m "restore: ${cleanId}" && git push`;
-  }, [activeSnapshot]);
+  const handleTrigger = async (mode) => {
+    const activeToken = tokenInput.trim() || getSavedToken();
+    if (!activeToken) {
+      setShowTokenPanel(true);
+      setActionStatus("Enter a fine-grained GitHub PAT (Actions: Read and write) first.");
+      return;
+    }
 
-  const filteredRows = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter((r) =>
-      Object.values(r).some((v) => String(v).toLowerCase().includes(q))
+    if (mode === "restore" && selectedSnapshot === "latest") {
+      setActionStatus("Select a historical snapshot from the dropdown before restoring.");
+      return;
+    }
+
+    setActionBusy(true);
+    setActionUrl("");
+    setActionStatus(
+      mode === "restore"
+        ? `Dispatching restore for ${selectedSnapshot}...`
+        : "Dispatching criteria-based ETF discovery..."
     );
-  }, [rows, filter]);
+
+    try {
+      await dispatchWorkflow({
+        token: activeToken,
+        mode,
+        restoreSnapshot: mode === "restore" ? selectedSnapshot : "",
+        portfolioChf,
+      });
+
+      setActionStatus("Workflow dispatched. Waiting for GitHub Actions run...");
+
+      const run = await waitForLatestRun(activeToken, {
+        onStatus: (status, conclusion, url) => {
+          if (url) setActionUrl(url);
+          setActionStatus(
+            conclusion
+              ? `Run ${status}: ${conclusion}`
+              : `Run status: ${status}...`
+          );
+        },
+      });
+
+      if (run.conclusion === "success") {
+        setActionStatus("Workflow succeeded. Refreshing data from GitHub Pages...");
+        // Brief pause for Pages CDN propagation
+        await new Promise((r) => setTimeout(r, 4000));
+        setSelectedSnapshot("latest");
+        await loadData("latest");
+        setActionStatus("Dashboard refreshed with the latest snapshot.");
+      } else {
+        setActionStatus(`Workflow finished with conclusion: ${run.conclusion || "unknown"}`);
+      }
+    } catch (err) {
+      setActionStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
 
   return (
-    <main
-      style={{
-        fontFamily: "system-ui, -apple-system, sans-serif",
-        maxWidth: 1160,
-        margin: "32px auto",
-        padding: "0 16px",
-        color: "#111827",
-      }}
-    >
-      <header style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
+    <div style={styles.page}>
+      <header style={styles.header}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 28 }}>ETF Lens</h1>
-          <p style={{ margin: "4px 0 0", color: "#4b5563" }}>
-            {status} · Snapshot: <strong>{activeSnapshot}</strong>
+          <h1 style={styles.title}>ETF Lens</h1>
+          <p style={styles.subtitle}>
+            Criteria-driven UCITS ETF discovery &amp; point-in-time snapshot dashboard
           </p>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <label style={{ fontSize: 14 }}>
-            Portfolio (CHF):{" "}
-            <input
-              type="number"
-              value={totalChf}
-              onChange={(e) => setTotalChf(Number(e.target.value) || 0)}
-              style={{ width: 110, padding: "6px 8px" }}
-            />
-          </label>
-          <select
-            value={activeSnapshot}
-            onChange={async (e) => {
-              const val = e.target.value;
-              if (val === "latest") {
-                await loadSnapshotFile("etf_scan_latest.csv", "Active snapshot", "latest");
-                return;
-              }
-              const item = historyIndex.find((h) => h.snapshot_id === val);
-              if (item?.public_file || item?.file) {
-                await loadSnapshotFile(
-                  item.public_file || item.file,
-                  `Point-in-time ${item.created_utc || val}`,
-                  val
-                );
-              }
-            }}
-            style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid #d1d5db" }}
+
+        <div style={styles.headerActions}>
+          <button
+            type="button"
+            style={styles.secondaryBtn}
+            onClick={() => setShowTokenPanel((v) => !v)}
           >
-            <option value="latest">Latest (Active)</option>
-            {historyIndex.map((h) => (
-              <option key={`${h.snapshot_id}-${h.event}`} value={h.snapshot_id}>
-                {h.snapshot_id} ({h.event || "scan"})
-              </option>
-            ))}
-          </select>
-          <label
-            style={{
-              padding: "6px 12px",
-              border: "1px solid #d1d5db",
-              borderRadius: 6,
-              cursor: "pointer",
-              fontSize: 14,
-            }}
+            {tokenSaved ? "PAT Connected" : "Set GitHub PAT"}
+          </button>
+          <button
+            type="button"
+            style={styles.primaryBtn}
+            disabled={actionBusy}
+            onClick={() => handleTrigger("scan")}
           >
-            Import CSV
-            <input type="file" accept=".csv,text/csv" onChange={handleFileUpload} hidden />
-          </label>
+            {actionBusy ? "Running..." : "Run Discovery"}
+          </button>
         </div>
       </header>
 
-      {restoreCommand && (
-        <section
-          style={{
-            marginTop: 14,
-            padding: 12,
-            background: "#fffbeb",
-            border: "1px solid #f59e0b",
-            borderRadius: 8,
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 12,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ fontSize: 13 }}>
-            Viewing historical snapshot <strong>{activeSnapshot}</strong>. Restore to repo &amp; Pages:
-            <code style={{ display: "block", marginTop: 4 }}>{restoreCommand}</code>
+      {showTokenPanel && (
+        <section style={styles.panel}>
+          <div style={styles.panelRow}>
+            <label style={styles.label}>
+              Fine-grained GitHub PAT (stored only in browser localStorage)
+            </label>
+            <input
+              type="password"
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              placeholder="github_pat_..."
+              style={styles.input}
+            />
+            <button type="button" style={styles.secondaryBtn} onClick={handleSaveToken}>
+              Save Token
+            </button>
+            <button
+              type="button"
+              style={styles.ghostBtn}
+              onClick={() => {
+                setTokenInput("");
+                saveToken("");
+                setTokenSaved(false);
+                setActionStatus("GitHub PAT cleared.");
+              }}
+            >
+              Clear
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => downloadText(`restore_${activeSnapshot}.json`, JSON.stringify(rows, null, 2), "application/json")}
-            style={{ padding: "6px 12px", borderRadius: 6, border: "1px solid #b45309", cursor: "pointer" }}
-          >
-            Export Snapshot JSON
-          </button>
+          <p style={styles.hint}>
+            Scope: repository <strong>navin-sharma/etf-lens</strong> only &middot; Repository
+            permissions: <strong>Actions: Read and write</strong>.
+          </p>
         </section>
       )}
 
-      <div style={{ marginTop: 16 }}>
-        <input
-          type="search"
-          placeholder="Filter discovered ETFs by ticker, name, sleeve, or query..."
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          style={{ width: "100%", padding: "8px 12px", borderRadius: 6, border: "1px solid #d1d5db" }}
-        />
-      </div>
+      <section style={styles.toolbar}>
+        <div style={styles.controlGroup}>
+          <label style={styles.label}>Snapshot</label>
+          <select
+            value={selectedSnapshot}
+            onChange={(e) => setSelectedSnapshot(e.target.value)}
+            style={styles.select}
+          >
+            <option value="latest">Latest (etf_scan_latest.csv)</option>
+            {history.map((entry) => (
+              <option key={`${entry.snapshot_id}-${entry.event}`} value={entry.snapshot_id}>
+                {entry.snapshot_id} ({entry.event}
+                {entry.row_count ? ` · ${entry.row_count} ETFs` : ""})
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            style={styles.secondaryBtn}
+            disabled={actionBusy || selectedSnapshot === "latest"}
+            onClick={() => handleTrigger("restore")}
+          >
+            Restore Selected
+          </button>
+        </div>
 
-      <table style={{ width: "100%", borderCollapse: "collapse", marginTop: 20, fontSize: 14 }}>
-        <thead>
-          <tr style={{ borderBottom: "2px solid #e5e7eb", textAlign: "left" }}>
-            <th style={{ padding: 8 }}>Ticker</th>
-            <th style={{ padding: 8 }}>Discovered ETF</th>
-            <th style={{ padding: 8 }}>Sleeve</th>
-            <th style={{ padding: 8, textAlign: "right" }}>Weight</th>
-            <th style={{ padding: 8, textAlign: "right" }}>Target CHF</th>
-            <th style={{ padding: 8, textAlign: "right" }}>Last Close</th>
-            <th style={{ padding: 8, textAlign: "right" }}>CHF Price</th>
-            <th style={{ padding: 8, textAlign: "right" }}>Est. Shares</th>
-          </tr>
-        </thead>
-        <tbody>
-          {filteredRows.map((r, i) => {
-            const weight = Number(r.target_weight) || 0;
-            const targetChf = totalChf * weight;
-            const priceChf = Number(r.price_chf);
-            const estShares =
-              Number.isFinite(priceChf) && priceChf > 0
-                ? (targetChf / priceChf).toFixed(2)
-                : r.est_shares || "—";
+        <div style={styles.controlGroup}>
+          <label style={styles.label}>Portfolio (CHF)</label>
+          <input
+            type="number"
+            min="1000"
+            step="1000"
+            value={portfolioChf}
+            onChange={(e) => setPortfolioChf(Number(e.target.value) || 50000)}
+            style={{ ...styles.input, width: 120 }}
+          />
+          <button
+            type="button"
+            style={styles.ghostBtn}
+            disabled={loading}
+            onClick={() => loadData(selectedSnapshot)}
+          >
+            Refresh View
+          </button>
+        </div>
+      </section>
 
-            return (
-              <tr key={`${r.yf_ticker || r.ticker}-${i}`} style={{ borderBottom: "1px solid #f3f4f6" }}>
-                <td style={{ padding: 8, fontWeight: 600 }}>{r.ticker}</td>
-                <td style={{ padding: 8 }}>
-                  {r.name}
-                  <div style={{ fontSize: 12, color: "#6b7280" }}>
-                    {r.yf_ticker} · via "{r.discovered_via}"
-                  </div>
-                </td>
-                <td style={{ padding: 8 }}>{r.sleeve}</td>
-                <td style={{ padding: 8, textAlign: "right" }}>{(weight * 100).toFixed(1)}%</td>
-                <td style={{ padding: 8, textAlign: "right" }}>CHF {Math.round(targetChf).toLocaleString()}</td>
-                <td style={{ padding: 8, textAlign: "right" }}>
-                  {r.last_close ? `${r.last_close} ${r.currency || ""}`.trim() : "—"}
-                </td>
-                <td style={{ padding: 8, textAlign: "right" }}>
-                  {r.price_chf ? Number(r.price_chf).toFixed(2) : "—"}
-                </td>
-                <td style={{ padding: 8, textAlign: "right" }}>{estShares}</td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </main>
+      {actionStatus && (
+        <div style={styles.statusBanner}>
+          <span>{actionStatus}</span>
+          {actionUrl && (
+            <a href={actionUrl} target="_blank" rel="noreferrer" style={styles.link}>
+              View Run &rarr;
+            </a>
+          )}
+        </div>
+      )}
+
+      {error && <div style={styles.errorBanner}>{error}</div>}
+
+      <section style={styles.kpiGrid}>
+        <div style={styles.card}>
+          <div style={styles.cardLabel}>Active Snapshot</div>
+          <div style={styles.cardValue}>{totals.activeSnapshotId || "—"}</div>
+        </div>
+        <div style={styles.card}>
+          <div style={styles.cardLabel}>Discovered ETFs</div>
+          <div style={styles.cardValue}>{rows.length}</div>
+        </div>
+        <div style={styles.card}>
+          <div style={styles.cardLabel}>Total Target</div>
+          <div style={styles.cardValue}>CHF {formatNum(totals.totalChf, 0)}</div>
+        </div>
+        <div style={styles.card}>
+          <div style={styles.cardLabel}>Last Updated (UTC)</div>
+          <div style={styles.cardValueSmall}>
+            {totals.updatedUtc ? totals.updatedUtc.replace("T", " ").slice(0, 19) : "—"}
+          </div>
+        </div>
+      </section>
+
+      {sleeveSummary.length > 0 && (
+        <section style={styles.panel}>
+          <h2 style={styles.sectionTitle}>Sleeve Allocation</h2>
+          <div style={styles.sleeveList}>
+            {sleeveSummary.map((s) => (
+              <div key={s.sleeve} style={styles.sleeveItem}>
+                <div style={styles.sleeveHeader}>
+                  <span>
+                    {s.sleeve} <span style={styles.muted}>({s.count})</span>
+                  </span>
+                  <span>
+                    {formatPct(s.weight)} &middot; CHF {formatNum(s.targetChf, 0)}
+                  </span>
+                </div>
+                <div style={styles.barTrack}>
+                  <div
+                    style={{
+                      ...styles.barFill,
+                      width: `${Math.min(100, Math.max(0, s.weight * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section style={styles.panel}>
+        <h2 style={styles.sectionTitle}>Discovered Holdings</h2>
+        {loading ? (
+          <p style={styles.muted}>Loading snapshot data...</p>
+        ) : rows.length === 0 ? (
+          <p style={styles.muted}>No ETF rows found in the selected snapshot.</p>
+        ) : (
+          <div style={styles.tableWrap}>
+            <table style={styles.table}>
+              <thead>
+                <tr>
+                  <th style={styles.th}>Ticker</th>
+                  <th style={styles.th}>Name</th>
+                  <th style={styles.th}>Sleeve</th>
+                  <th style={styles.thRight}>Ccy</th>
+                  <th style={styles.thRight}>Last</th>
+                  <th style={styles.thRight}>Price (CHF)</th>
+                  <th style={styles.thRight}>Weight</th>
+                  <th style={styles.thRight}>Target (CHF)</th>
+                  <th style={styles.thRight}>Est. Shares</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r, i) => (
+                  <tr key={`${r.yf_ticker || r.ticker}-${i}`} style={styles.tr}>
+                    <td style={styles.tdMono}>{r.ticker || r.yf_ticker || "—"}</td>
+                    <td style={styles.td}>{r.name || "—"}</td>
+                    <td style={styles.td}>{r.sleeve || "—"}</td>
+                    <td style={styles.tdRight}>{r.currency || "—"}</td>
+                    <td style={styles.tdRight}>{formatNum(r.last_close, 2)}</td>
+                    <td style={styles.tdRight}>{formatNum(r.price_chf, 2)}</td>
+                    <td style={styles.tdRight}>{formatPct(r.target_weight)}</td>
+                    <td style={styles.tdRight}>{formatNum(r.target_chf, 0)}</td>
+                    <td style={styles.tdRight}>{formatNum(r.est_shares, 2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
   );
 }
+
+const styles = {
+  page: {
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    maxWidth: 1180,
+    margin: "0 auto",
+    padding: "24px 20px 60px",
+    color: "#e6edf3",
+    backgroundColor: "#0d1117",
+    minHeight: "100vh",
+  },
+  header: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 16,
+    marginBottom: 20,
+  },
+  title: { margin: 0, fontSize: 28, fontWeight: 700, letterSpacing: "-0.02em" },
+  subtitle: { margin: "4px 0 0", color: "#8b949e", fontSize: 14 },
+  headerActions: { display: "flex", gap: 10, alignItems: "center" },
+  toolbar: {
+    display: "flex",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 12,
+    marginBottom: 16,
+  },
+  controlGroup: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
+  panel: {
+    background: "#161b22",
+    border: "1px solid #30363d",
+    borderRadius: 10,
+    padding: 16,
+    marginBottom: 16,
+  },
+  panelRow: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" },
+  label: { fontSize: 13, color: "#8b949e" },
+  hint: { margin: "8px 0 0", fontSize: 12, color: "#8b949e" },
+  input: {
+    background: "#0d1117",
+    border: "1px solid #30363d",
+    borderRadius: 6,
+    color: "#e6edf3",
+    padding: "7px 10px",
+    fontSize: 13,
+    minWidth: 220,
+  },
+  select: {
+    background: "#0d1117",
+    border: "1px solid #30363d",
+    borderRadius: 6,
+    color: "#e6edf3",
+    padding: "7px 10px",
+    fontSize: 13,
+  },
+  primaryBtn: {
+    background: "#238636",
+    border: "1px solid #2ea043",
+    borderRadius: 6,
+    color: "#fff",
+    padding: "8px 14px",
+    fontSize: 13,
+    fontWeight: 600,
+    cursor: "pointer",
+  },
+  secondaryBtn: {
+    background: "#21262d",
+    border: "1px solid #30363d",
+    borderRadius: 6,
+    color: "#e6edf3",
+    padding: "8px 12px",
+    fontSize: 13,
+    cursor: "pointer",
+  },
+  ghostBtn: {
+    background: "transparent",
+    border: "1px solid #30363d",
+    borderRadius: 6,
+    color: "#8b949e",
+    padding: "8px 12px",
+    fontSize: 13,
+    cursor: "pointer",
+  },
+  statusBanner: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    background: "#1f2937",
+    border: "1px solid #388bfd",
+    borderRadius: 8,
+    padding: "10px 14px",
+    marginBottom: 16,
+    fontSize: 13,
+  },
+  errorBanner: {
+    background: "#3d1a1f",
+    border: "1px solid #f85149",
+    borderRadius: 8,
+    padding: "10px 14px",
+    marginBottom: 16,
+    fontSize: 13,
+    color: "#ffb4b0",
+  },
+  link: { color: "#58a6ff", textDecoration: "none", fontWeight: 600 },
+  kpiGrid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+    gap: 12,
+    marginBottom: 16,
+  },
+  card: {
+    background: "#161b22",
+    border: "1px solid #30363d",
+    borderRadius: 10,
+    padding: 14,
+  },
+  cardLabel: { fontSize: 12, color: "#8b949e", marginBottom: 6 },
+  cardValue: { fontSize: 20, fontWeight: 700 },
+  cardValueSmall: { fontSize: 15, fontWeight: 600 },
+  sectionTitle: { margin: "0 0 12px", fontSize: 16, fontWeight: 600 },
+  sleeveList: { display: "flex", flexDirection: "column", gap: 10 },
+  sleeveItem: { display: "flex", flexDirection: "column", gap: 4 },
+  sleeveHeader: { display: "flex", justifyContent: "space-between", fontSize: 13 },
+  barTrack: {
+    height: 8,
+    borderRadius: 999,
+    background: "#0d1117",
+    overflow: "hidden",
+    border: "1px solid #30363d",
+  },
+  barFill: { height: "100%", background: "#58a6ff", borderRadius: 999 },
+  muted: { color: "#8b949e" },
+  tableWrap: { overflowX: "auto" },
+  table: { width: "100%", borderCollapse: "collapse", fontSize: 13 },
+  th: {
+    textAlign: "left",
+    padding: "8px 10px",
+    borderBottom: "1px solid #30363d",
+    color: "#8b949e",
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+  },
+  thRight: {
+    textAlign: "right",
+    padding: "8px 10px",
+    borderBottom: "1px solid #30363d",
+    color: "#8b949e",
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+  },
+  tr: { borderBottom: "1px solid #21262d" },
+  td: { padding: "8px 10px", verticalAlign: "top" },
+  tdMono: {
+    padding: "8px 10px",
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+    fontWeight: 600,
+    color: "#79c0ff",
+    whiteSpace: "nowrap",
+  },
+  tdRight: { padding: "8px 10px", textAlign: "right", whiteSpace: "nowrap" },
+};
