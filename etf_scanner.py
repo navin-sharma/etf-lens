@@ -1,388 +1,392 @@
+#!/usr/bin/env python3
+"""Criteria-driven UCITS SIX/SWX ETF discovery & snapshot manager."""
+
+from __future__ import annotations
+
 import argparse
+import csv
 import hashlib
 import json
-import os
-import re
 import shutil
+import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from typing import Any
 
-import pandas as pd
 import yfinance as yf
 
 ROOT = Path(__file__).resolve().parent
+CRITERIA_PATH = ROOT / "discovery_criteria.json"
+LATEST_CSV = ROOT / "etf_scan_latest.csv"
+PUBLIC_LATEST_CSV = ROOT / "public" / "etf_scan_latest.csv"
 HISTORY_DIR = ROOT / "history"
 SNAPSHOTS_DIR = HISTORY_DIR / "snapshots"
-PUBLIC_DIR = ROOT / "public"
-PUBLIC_HISTORY_DIR = PUBLIC_DIR / "history"
+INDEX_JSON = HISTORY_DIR / "index.json"
+PUBLIC_HISTORY_DIR = ROOT / "public" / "history"
 PUBLIC_SNAPSHOTS_DIR = PUBLIC_HISTORY_DIR / "snapshots"
-INDEX_PATH = HISTORY_DIR / "index.json"
-PUBLIC_INDEX_PATH = PUBLIC_HISTORY_DIR / "index.json"
-LATEST_CSV = ROOT / "etf_scan_latest.csv"
-PUBLIC_LATEST_CSV = PUBLIC_DIR / "etf_scan_latest.csv"
-CRITERIA_FILE = ROOT / "discovery_criteria.json"
+PUBLIC_INDEX_JSON = PUBLIC_HISTORY_DIR / "index.json"
 
-DEFAULT_CRITERIA_QUERIES = [
-    "UCITS ETF S&P 500 accumulating",
-    "UCITS ETF MSCI World ex USA",
-    "UCITS ETF MSCI Emerging Markets IMI",
-    "UCITS ETF Swiss Performance Index SPI",
+DEFAULT_CRITERIA: dict[str, Any] = {
+    "venue": {"suffix": ".SW", "exchanges": ["EBS", "SWX", "SIX"]},
+    "exclusions": {"name_patterns": ["hedged", "2x", "3x", "inverse", "short", "leveraged", "daily"]},
+    "sleeves": [
+        {
+            "name": "US Core",
+            "target_weight": 0.60,
+            "queries": ["S&P 500 UCITS ETF SW", "US Equity UCITS ETF SW", "S&P 500 Swap UCITS"],
+            "include_patterns": ["s&p 500", "usa", "us ", "sp500"],
+            "top_n": 1,
+        },
+        {
+            "name": "Developed ex-US",
+            "target_weight": 0.20,
+            "queries": ["MSCI World ex USA UCITS ETF SW", "World ex-USA UCITS ETF", "Europe Pacific UCITS SW"],
+            "include_patterns": ["ex-usa", "ex usa", "world ex", "ex-us", "msci world"],
+            "top_n": 1,
+        },
+        {
+            "name": "Emerging Markets",
+            "target_weight": 0.10,
+            "queries": ["MSCI EM IMI UCITS ETF SW", "Emerging Markets UCITS ETF SW"],
+            "include_patterns": ["emerging", "em imi", "msci em"],
+            "top_n": 1,
+        },
+        {
+            "name": "Swiss Home Bias",
+            "target_weight": 0.10,
+            "queries": ["Core SPI ETF SW", "SMI ETF SW", "Swiss Performance Index ETF"],
+            "include_patterns": ["spi", "smi", "swiss"],
+            "top_n": 1,
+        },
+    ],
+}
+
+CSV_FIELDS = [
+    "snapshot_id",
+    "updated_utc",
+    "sleeve",
+    "ticker",
+    "yf_ticker",
+    "name",
+    "exchange",
+    "currency",
+    "last_close",
+    "fx_to_chf",
+    "price_chf",
+    "target_weight",
+    "target_chf",
+    "est_shares",
 ]
 
-DEFAULT_SLEEVE_CRITERIA = [
-    (r"\b(spi|swiss performance|smi|swiss equity)\b", "Swiss Home Bias", 0.10, "CHF"),
-    (r"\b(emerging|em imi|msci em)\b", "Emerging Markets", 0.10, "USD"),
-    (r"\b(ex-?us|ex-?usa|developed ex|world ex)\b", "Developed Markets ex-US", 0.20, "USD"),
-    (r"\b(s&p\s*500|us large|usa large)\b", "US Large Cap (Swap / 0% WHT)", 0.60, "USD"),
-]
 
-ALLOWED_EXCHANGE_MARKERS = ("EBS", "SWX", "SIX")
-ALLOWED_SUFFIXES = (".SW",)
-EXCLUDED_NAME_PATTERNS = re.compile(
-    r"\b(leveraged|2x|3x|-2x|-3x|inverse|short|hedged\s+eur|hedged\s+gbp|bond|treasury|money\s+market)\b",
-    re.I,
-)
-
-
-def utc_now_slug() -> tuple[str, str]:
-    now = datetime.now(timezone.utc)
-    return now.isoformat(), now.strftime("%Y%m%dT%H%M%SZ")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def load_index() -> list[dict]:
-    if not INDEX_PATH.exists():
-        return []
+def load_criteria() -> dict[str, Any]:
+    if not CRITERIA_PATH.exists():
+        print(f"[warn] {CRITERIA_PATH.name} not found; using built-in default criteria.")
+        return DEFAULT_CRITERIA
     try:
-        payload = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
-        return payload if isinstance(payload, list) else []
-    except Exception:
-        return []
+        data = json.loads(CRITERIA_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("sleeves"):
+            return data
+    except Exception as exc:
+        print(f"[warn] Failed to read {CRITERIA_PATH.name}: {exc}; using defaults.")
+    return DEFAULT_CRITERIA
 
 
-def save_index(entries: list[dict]) -> None:
-    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
-    SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-    PUBLIC_SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(entries, indent=2)
-    INDEX_PATH.write_text(serialized, encoding="utf-8")
-    PUBLIC_INDEX_PATH.write_text(serialized, encoding="utf-8")
+def yahoo_search(query: str, quotes_count: int = 15) -> list[dict[str, Any]]:
+    encoded = urllib.parse.quote(query)
+    urls = [
+        f"https://query1.finance.yahoo.com/v1/finance/search?q={encoded}&quotesCount={quotes_count}&newsCount=0",
+        f"https://query2.finance.yahoo.com/v1/finance/search?q={encoded}&quotesCount={quotes_count}&newsCount=0",
+    ]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+        "Accept": "application/json",
+    }
+    for attempt in range(2):
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    quotes = payload.get("quotes") or []
+                    if quotes:
+                        return quotes
+            except Exception as exc:
+                print(f"[debug] search retry={attempt} failed for '{query}': {exc}")
+        time.sleep(0.8 * (attempt + 1))
+    return []
 
 
-def sync_latest(csv_path: Path) -> None:
-    PUBLIC_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(csv_path, LATEST_CSV)
-    shutil.copyfile(csv_path, PUBLIC_LATEST_CSV)
+def is_eligible(quote: dict[str, Any], suffix: str, exchanges: set[str], exclude_patterns: list[str]) -> bool:
+    symbol = str(quote.get("symbol") or "").upper()
+    qtype = str(quote.get("quoteType") or "").upper()
+    exchange = str(quote.get("exchange") or "").upper()
+    name = str(quote.get("longname") or quote.get("shortname") or "").lower()
 
-
-def load_criteria_config() -> tuple[list[str], list[tuple[re.Pattern, str, float, str]], int, int]:
-    queries = list(DEFAULT_CRITERIA_QUERIES)
-    max_per_sleeve = 2
-    max_total = 12
-    sleeve_source = None
-
-    env_queries = os.getenv("ETF_DISCOVERY_QUERIES", "").strip()
-    if env_queries:
-        parsed = [q.strip() for q in env_queries.split("||") if q.strip()]
-        if parsed:
-            queries = parsed
-
-    if CRITERIA_FILE.exists():
-        try:
-            cfg = json.loads(CRITERIA_FILE.read_text(encoding="utf-8"))
-            if isinstance(cfg, dict):
-                if not env_queries and isinstance(cfg.get("queries"), list) and cfg["queries"]:
-                    queries = [str(q).strip() for q in cfg["queries"] if str(q).strip()]
-                if isinstance(cfg.get("sleeves"), list) and cfg["sleeves"]:
-                    sleeve_source = cfg["sleeves"]
-                if isinstance(cfg.get("limits"), dict):
-                    max_per_sleeve = int(cfg["limits"].get("max_per_sleeve", max_per_sleeve))
-                    max_total = int(cfg["limits"].get("max_total", max_total))
-        except Exception:
-            pass
-
-    compiled_rules: list[tuple[re.Pattern, str, float, str]] = []
-    if sleeve_source:
-        for rule in sleeve_source:
-            compiled_rules.append((
-                re.compile(str(rule["pattern"]), re.I),
-                str(rule["sleeve"]),
-                float(rule["weight"]),
-                str(rule.get("currency", "USD")).upper(),
-            ))
-    else:
-        for pattern, sleeve, weight, currency in DEFAULT_SLEEVE_CRITERIA:
-            compiled_rules.append((re.compile(pattern, re.I), sleeve, weight, currency))
-
-    return queries, compiled_rules, max_per_sleeve, max_total
-
-
-def is_eligible_ucits_six(symbol: str, quote_type: str, exchange: str, name: str) -> bool:
-    if quote_type and quote_type.upper() != "ETF":
+    if not symbol.endswith(suffix.upper()):
+        if exchange not in exchanges:
+            return False
+    if qtype and qtype not in {"ETF", "MUTUALFUND"}:
         return False
-    sym_upper = symbol.upper()
-    ex_upper = exchange.upper()
-    on_venue = sym_upper.endswith(ALLOWED_SUFFIXES) or any(
-        marker in ex_upper for marker in ALLOWED_EXCHANGE_MARKERS
-    )
-    if not on_venue:
-        return False
-    if EXCLUDED_NAME_PATTERNS.search(name):
+    if any(pat in name for pat in exclude_patterns):
         return False
     return True
 
 
-def discover_by_criteria(
-    queries: list[str],
-    max_per_sleeve: int = 2,
-    max_total: int = 12,
-) -> list[dict]:
-    discovered: dict[str, dict] = {}
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-        "Accept": "application/json",
-    }
-
-    for query in queries:
-        base_url = (
-            f"https://query1.finance.yahoo.com/v1/finance/search"
-            f"?q={quote(query)}&quotesCount=15&newsCount=0&listsCount=0"
-        )
-        payload = None
-        for endpoint in (base_url, base_url.replace("query1.", "query2.")):
-            try:
-                req = Request(endpoint, headers=headers)
-                with urlopen(req, timeout=10) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                break
-            except Exception:
-                continue
-
-        if not isinstance(payload, dict):
-            continue
-
-        query_hits = 0
-        for item in payload.get("quotes", []):
-            symbol = str(item.get("symbol", "")).strip()
-            quote_type = str(item.get("quoteType", "")).strip()
-            exchange = str(item.get("exchange", "")).strip()
-            name = str(item.get("longname") or item.get("shortname") or symbol).strip()
-
-            if not symbol or not is_eligible_ucits_six(symbol, quote_type, exchange, name):
-                continue
-
-            norm_sym = symbol if symbol.upper().endswith(".SW") else f"{symbol.split('.')[0]}.SW"
-            if norm_sym not in discovered:
-                discovered[norm_sym] = {
-                    "yf_ticker": norm_sym,
-                    "ticker": norm_sym.rsplit(".", 1)[0],
-                    "name": name,
-                    "exchange": exchange or "SIX",
-                    "discovered_via": query,
-                }
-                query_hits += 1
-                if query_hits >= max_per_sleeve or len(discovered) >= max_total:
-                    break
-
-        if len(discovered) >= max_total:
-            break
-
-    return list(discovered.values())
-
-
-def classify_by_criteria(
-    name: str,
-    currency: str,
-    rules: list[tuple[re.Pattern, str, float, str]],
-) -> tuple[str, float]:
-    for pattern, sleeve, weight, _ in rules:
-        if pattern.search(name):
-            return sleeve, weight
-    return ("Swiss Home Bias", 0.10) if currency == "CHF" else ("Global UCITS Discovery", 0.10)
-
-
-def fetch_usd_chf() -> float | None:
+def fetch_fx_to_chf(currency: str, cache: dict[str, float]) -> float:
+    ccy = (currency or "CHF").upper()
+    if ccy == "CHF":
+        return 1.0
+    if ccy in cache:
+        return cache[ccy]
+    pair = f"{ccy}CHF=X"
     try:
-        hist = yf.Ticker("USDCHF=X").history(period="5d")
-        if hist is not None and not hist.empty and "Close" in hist:
-            series = hist["Close"].dropna()
-            if not series.empty:
-                return float(series.iloc[-1])
-    except Exception:
-        pass
-    return None
+        hist = yf.Ticker(pair).history(period="5d")
+        if not hist.empty:
+            rate = float(hist["Close"].dropna().iloc[-1])
+            if rate > 0:
+                cache[ccy] = rate
+                return rate
+    except Exception as exc:
+        print(f"[warn] FX lookup failed for {pair}: {exc}")
+    cache[ccy] = 1.0
+    return 1.0
 
 
-def fetch_quote_metrics(yf_ticker: str, fallback_currency: str) -> tuple[str, float | None]:
-    currency = fallback_currency
-    last_close = None
-    ticker_obj = yf.Ticker(yf_ticker)
-
+def fetch_price_and_currency(yf_ticker: str) -> tuple[float | None, str]:
     try:
-        info = ticker_obj.fast_info or {}
-        if info.get("currency"):
-            currency = str(info["currency"]).upper()
-        if info.get("lastPrice") is not None:
-            last_close = float(info["lastPrice"])
-    except Exception:
-        pass
-
-    if last_close is None:
+        t = yf.Ticker(yf_ticker)
+        hist = t.history(period="5d")
+        price = float(hist["Close"].dropna().iloc[-1]) if not hist.empty else None
+        ccy = "CHF"
         try:
-            hist = ticker_obj.history(period="5d")
-            if hist is not None and not hist.empty and "Close" in hist:
-                series = hist["Close"].dropna()
-                if not series.empty:
-                    last_close = float(series.iloc[-1])
+            fi = getattr(t, "fast_info", None)
+            if fi and getattr(fi, "currency", None):
+                ccy = str(fi.currency).upper()
         except Exception:
             pass
+        return price, ccy
+    except Exception as exc:
+        print(f"[warn] Price lookup failed for {yf_ticker}: {exc}")
+        return None, "CHF"
 
-    return currency, last_close
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
 
 
-def run_scan(portfolio_chf: float = 50000.0) -> dict:
-    queries, sleeve_rules, max_per_sleeve, max_total = load_criteria_config()
-    candidates = discover_by_criteria(queries, max_per_sleeve=max_per_sleeve, max_total=max_total)
-    usd_chf = fetch_usd_chf()
-    updated_utc, slug = utc_now_slug()
+def ensure_dirs() -> None:
+    for d in (SNAPSHOTS_DIR, PUBLIC_SNAPSHOTS_DIR, PUBLIC_LATEST_CSV.parent):
+        d.mkdir(parents=True, exist_ok=True)
 
-    raw_rows = []
-    for cand in candidates:
-        yf_ticker = cand["yf_ticker"]
-        currency, last_close = fetch_quote_metrics(yf_ticker, "USD")
-        sleeve, raw_weight = classify_by_criteria(cand["name"], currency, sleeve_rules)
-        price_chf = (
-            last_close * usd_chf
-            if (last_close is not None and currency == "USD" and usd_chf)
-            else last_close
-        )
 
-        raw_rows.append({
-            "snapshot_id": slug,
-            "ticker": cand["ticker"],
-            "yf_ticker": yf_ticker,
-            "name": cand["name"],
-            "currency": currency,
-            "sleeve": sleeve,
-            "raw_weight": raw_weight,
-            "last_close": round(last_close, 4) if last_close is not None else "",
-            "usd_chf": round(usd_chf, 4) if (currency == "USD" and usd_chf is not None) else "",
-            "price_chf": round(price_chf, 4) if price_chf is not None else "",
-            "discovered_via": cand["discovered_via"],
-            "updated_utc": updated_utc,
-        })
+def load_index() -> list[dict[str, Any]]:
+    if not INDEX_JSON.exists():
+        return []
+    try:
+        data = json.loads(INDEX_JSON.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
 
-    if not raw_rows:
-        raise RuntimeError("Criteria-based discovery returned 0 eligible ETFs; aborting snapshot write.")
 
-    weight_sum = sum(row["raw_weight"] for row in raw_rows) or 1.0
-    for row in raw_rows:
-        norm_weight = row["raw_weight"] / weight_sum
-        target_chf = portfolio_chf * norm_weight
-        price_chf = float(row["price_chf"]) if row["price_chf"] != "" else 0.0
-        row["target_weight"] = round(norm_weight, 4)
-        row["target_chf"] = round(target_chf, 2)
-        row["est_shares"] = round(target_chf / price_chf, 4) if price_chf > 0 else ""
-        del row["raw_weight"]
+def save_index(entries: list[dict[str, Any]]) -> None:
+    text = json.dumps(entries, indent=2) + "\n"
+    INDEX_JSON.write_text(text, encoding="utf-8")
+    PUBLIC_INDEX_JSON.write_text(text, encoding="utf-8")
 
-    snap_name = f"scan_{slug}.csv"
+
+def write_snapshot(rows: list[dict[str, Any]], snapshot_id: str, event: str) -> None:
+    ensure_dirs()
+    snap_name = f"scan_{snapshot_id}.csv"
     snap_path = SNAPSHOTS_DIR / snap_name
     pub_snap_path = PUBLIC_SNAPSHOTS_DIR / snap_name
-    SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-    PUBLIC_SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    pd.DataFrame(raw_rows).to_csv(snap_path, index=False)
-    shutil.copyfile(snap_path, pub_snap_path)
-    sync_latest(snap_path)
+    with snap_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
 
-    entry = {
-        "snapshot_id": slug,
-        "event": "scan",
-        "created_utc": updated_utc,
-        "file": f"history/snapshots/{snap_name}",
-        "public_file": f"history/snapshots/{snap_name}",
-        "sha256": sha256_file(snap_path),
-        "row_count": len(raw_rows),
-        "portfolio_chf": portfolio_chf,
-        "criteria_queries": queries,
-    }
+    shutil.copy2(snap_path, pub_snap_path)
+    shutil.copy2(snap_path, LATEST_CSV)
+    shutil.copy2(snap_path, PUBLIC_LATEST_CSV)
+
     index = load_index()
-    index.insert(0, entry)
+    index.insert(
+        0,
+        {
+            "snapshot_id": snapshot_id,
+            "event": event,
+            "row_count": len(rows),
+            "sha256": sha256_file(snap_path),
+            "file": f"history/snapshots/{snap_name}",
+            "public_file": f"history/snapshots/{snap_name}",
+        },
+    )
     save_index(index)
-    print(f"Saved snapshot {slug} ({len(raw_rows)} ETFs)")
-    return entry
+    print(f"[ok] Wrote snapshot {snapshot_id} ({len(rows)} rows) to {snap_path.relative_to(ROOT)}")
 
 
-def restore_snapshot(snapshot_id: str) -> dict:
-    snap_name = snapshot_id if snapshot_id.startswith("scan_") else f"scan_{snapshot_id}"
-    if not snap_name.endswith(".csv"):
-        snap_name = f"{snap_name}.csv"
-    snap_path = SNAPSHOTS_DIR / snap_name
+def restore_snapshot(snapshot_id: str) -> None:
+    ensure_dirs()
+    snap_path = SNAPSHOTS_DIR / f"scan_{snapshot_id}.csv"
     if not snap_path.exists():
         raise FileNotFoundError(f"Snapshot not found: {snap_path}")
 
-    sync_latest(snap_path)
-    shutil.copyfile(snap_path, PUBLIC_SNAPSHOTS_DIR / snap_name)
-    restored_utc, restore_slug = utc_now_slug()
-    entry = {
-        "snapshot_id": restore_slug,
-        "restored_from": snap_name.removeprefix("scan_").removesuffix(".csv"),
-        "event": "restore",
-        "created_utc": restored_utc,
-        "file": f"history/snapshots/{snap_name}",
-        "public_file": f"history/snapshots/{snap_name}",
-        "sha256": sha256_file(snap_path),
-    }
+    shutil.copy2(snap_path, LATEST_CSV)
+    shutil.copy2(snap_path, PUBLIC_LATEST_CSV)
+    pub_snap_path = PUBLIC_SNAPSHOTS_DIR / snap_path.name
+    if not pub_snap_path.exists():
+        shutil.copy2(snap_path, pub_snap_path)
+
+    with snap_path.open("r", encoding="utf-8") as f:
+        row_count = max(0, sum(1 for _ in f) - 1)
+
     index = load_index()
-    index.insert(0, entry)
+    index.insert(
+        0,
+        {
+            "snapshot_id": snapshot_id,
+            "event": "restore",
+            "row_count": row_count,
+            "sha256": sha256_file(snap_path),
+            "file": f"history/snapshots/{snap_path.name}",
+            "public_file": f"history/snapshots/{snap_path.name}",
+        },
+    )
     save_index(index)
-    print(f"Restored latest CSV from {snap_name}")
-    return entry
+    print(f"[ok] Restored snapshot {snapshot_id} ({row_count} rows)")
 
 
-def verify_history() -> None:
-    index = load_index()
-    mismatches = []
-    for entry in index:
-        rel = entry.get("file", "")
-        expected = entry.get("sha256", "")
-        path = ROOT / rel
-        if not path.exists():
-            mismatches.append((entry.get("snapshot_id"), "missing", rel))
+def normalize_sleeves(criteria: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = criteria.get("sleeves", [])
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        out = []
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("name", k)
+                out.append(item)
+        return out
+    return DEFAULT_CRITERIA["sleeves"]
+
+
+def run_scan(portfolio_chf: float) -> None:
+    criteria = load_criteria()
+    venue = criteria.get("venue") or {}
+    suffix = str(venue.get("suffix") or ".SW")
+    exchanges = {str(x).upper() for x in (venue.get("exchanges") or ["EBS", "SWX", "SIX"])}
+    excl_cfg = criteria.get("exclusions") or {}
+    exclude_patterns = [str(p).lower() for p in (excl_cfg.get("name_patterns") or [])]
+
+    sleeves = normalize_sleeves(criteria)
+    now = datetime.now(timezone.utc)
+    snapshot_id = now.strftime("%Y%m%dT%H%M%SZ")
+    updated_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    fx_cache: dict[str, float] = {}
+    selected_rows: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
+
+    for sleeve in sleeves:
+        sleeve_name = str(sleeve.get("name") or sleeve.get("label") or "Sleeve")
+        weight = float(sleeve.get("target_weight") or sleeve.get("weight") or 0.0)
+        if weight > 1.0:
+            weight = weight / 100.0
+        top_n = max(1, int(sleeve.get("top_n") or 1))
+        queries = sleeve.get("queries") or [f"{sleeve_name} UCITS ETF SW"]
+        include_patterns = [str(p).lower() for p in (sleeve.get("include_patterns") or [])]
+
+        candidates: list[dict[str, Any]] = []
+        for q in queries:
+            hits = yahoo_search(str(q))
+            for h in hits:
+                sym = str(h.get("symbol") or "").upper()
+                if not sym or sym in seen_symbols:
+                    continue
+                if not is_eligible(h, suffix, exchanges, exclude_patterns):
+                    continue
+                name_l = str(h.get("longname") or h.get("shortname") or "").lower()
+                if include_patterns and not any(p in name_l for p in include_patterns):
+                    continue
+                candidates.append(h)
+
+        # If include_patterns were too strict, retry without them
+        if not candidates:
+            for q in queries:
+                hits = yahoo_search(str(q))
+                for h in hits:
+                    sym = str(h.get("symbol") or "").upper()
+                    if not sym or sym in seen_symbols:
+                        continue
+                    if is_eligible(h, suffix, exchanges, exclude_patterns):
+                        candidates.append(h)
+
+        print(f"[info] Sleeve '{sleeve_name}': {len(candidates)} eligible candidates")
+        picked = candidates[:top_n]
+        if not picked:
             continue
-        actual = sha256_file(path)
-        if expected and actual != expected:
-            mismatches.append((entry.get("snapshot_id"), "checksum_mismatch", rel))
-    print(json.dumps({"total_entries": len(index), "mismatches": mismatches}, indent=2))
+
+        per_weight = weight / len(picked)
+        for h in picked:
+            yf_ticker = str(h.get("symbol") or "").upper()
+            seen_symbols.add(yf_ticker)
+            base_ticker = yf_ticker.replace(suffix.upper(), "")
+            name = str(h.get("longname") or h.get("shortname") or base_ticker)
+            exchange = str(h.get("exchange") or "SWX")
+
+            last_close, currency = fetch_price_and_currency(yf_ticker)
+            fx_to_chf = fetch_fx_to_chf(currency, fx_cache)
+            price_chf = (last_close * fx_to_chf) if (last_close is not None) else None
+            target_chf = portfolio_chf * per_weight
+            est_shares = (target_chf / price_chf) if (price_chf and price_chf > 0) else None
+
+            selected_rows.append(
+                {
+                    "snapshot_id": snapshot_id,
+                    "updated_utc": updated_utc,
+                    "sleeve": sleeve_name,
+                    "ticker": base_ticker,
+                    "yf_ticker": yf_ticker,
+                    "name": name,
+                    "exchange": exchange,
+                    "currency": currency,
+                    "last_close": f"{last_close:.4f}" if last_close is not None else "",
+                    "fx_to_chf": f"{fx_to_chf:.6f}",
+                    "price_chf": f"{price_chf:.4f}" if price_chf is not None else "",
+                    "target_weight": f"{per_weight:.4f}",
+                    "target_chf": f"{target_chf:.2f}",
+                    "est_shares": f"{est_shares:.4f}" if est_shares is not None else "",
+                }
+            )
+
+    if not selected_rows:
+        if LATEST_CSV.exists():
+            print("[warn] Live discovery returned 0 eligible ETFs; keeping existing etf_scan_latest.csv.")
+            return
+        raise RuntimeError("Criteria-based discovery returned 0 eligible ETFs and no existing CSV was found.")
+
+    write_snapshot(selected_rows, snapshot_id=snapshot_id, event="scan")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Criteria-driven UCITS ETF discovery & snapshot history")
+    parser = argparse.ArgumentParser(description="ETF Lens criteria-based scanner")
     parser.add_argument("--portfolio-chf", type=float, default=50000.0)
     parser.add_argument("--restore", type=str, default="")
-    parser.add_argument("--list", action="store_true")
-    parser.add_argument("--verify", action="store_true")
     args = parser.parse_args()
 
-    if args.list:
-        print(json.dumps(load_index(), indent=2))
-        return
-    if args.verify:
-        verify_history()
-        return
     if args.restore:
-        restore_snapshot(args.restore)
-        return
-    run_scan(portfolio_chf=args.portfolio_chf)
+        restore_snapshot(args.restore.strip())
+    else:
+        run_scan(portfolio_chf=args.portfolio_chf)
 
 
 if __name__ == "__main__":
