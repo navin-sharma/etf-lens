@@ -1,58 +1,4 @@
 {
-  "version": 1,
-  "portfolio_chf": 50000,
-  "venue": {
-    "allowed_suffixes": [".SW"],
-    "allowed_exchange_markers": ["EBS", "SWX", "SIX"],
-    "require_etf_quote_type": true,
-    "normalize_suffix": ".SW"
-  },
-  "limits": {
-    "quotes_per_query": 15,
-    "max_per_sleeve": 2,
-    "max_total": 12,
-    "request_timeout_sec": 10
-  },
-  "queries": [
-    "UCITS ETF S&P 500 accumulating",
-    "UCITS ETF MSCI World ex USA",
-    "UCITS ETF MSCI Emerging Markets IMI",
-    "UCITS ETF Swiss Performance Index SPI"
-  ],
-  "sleeves": [
-    {
-      "key": "us_core",
-      "sleeve": "US Large Cap (Swap / 0% WHT)",
-      "pattern": "\\b(s&p\\s*500|us large|usa large)\\b",
-      "weight": 0.60,
-      "currency": "USD",
-      "preferred_structure": "accumulating"
-    },
-    {
-      "key": "intl_ex_us",
-      "sleeve": "Developed Markets ex-US",
-      "pattern": "\\b(ex-?us|ex-?usa|developed ex|world ex)\\b",
-      "weight": 0.20,
-      "currency": "USD",
-      "preferred_structure": "accumulating"
-    },
-    {
-      "key": "emerging",
-      "sleeve": "Emerging Markets",
-      "pattern": "\\b(emerging|em imi|msci em)\\b",
-      "weight": 0.10,
-      "currency": "USD",
-      "preferred_structure": "accumulating"
-    },
-    {
-      "key": "swiss",
-      "sleeve": "Swiss Home Bias",
-      "pattern": "\\b(spi|swiss performance|smi|swiss equity)\\b",
-      "weight": 0.10,
-      "currency": "CHF",
-      "preferred_structure": "any"
-    }
-  ],
   "exclusions": {
     "name_patterns": [
       "\\bleveraged\\b",
@@ -61,18 +7,358 @@
       "\\binverse\\b",
       "\\bshort\\b",
       "\\bhedged\\s+(eur|gbp|chf)\\b",
-      "\\b(bond|bonds|treasury|sovereign|corporate\\s+debt)\\b",
-      "\\bmoney\\s+market\\b",
-      "\\bdistributing\\b"
-    ],
-    "symbol_patterns": [
-      "SHORT",
-      "INV"
+      "\\b(bond|bonds|treasury|sovereign)\\b",
+      "\\bmoney\\s+market\\b"
     ]
   },
-  "fx": {
-    "base_currency": "CHF",
-    "usd_chf_pair": "USDCHF=X",
-    "history_period": "5d"
-  }
+  "limits": {
+    "quotes_per_query": 15
+  },
+  "portfolio_chf": 50000,
+  "sleeves": [
+    {
+      "asset_type": "ETF",
+      "include_patterns": [
+        "s&p 500",
+        "s&p500",
+        "sp500"
+      ],
+      "key": "us_core",
+      "name": "US Core",
+      "queries": [
+        "S&P 500 UCITS ETF SIX",
+        "Invesco S&P 500 UCITS ETF SW"
+      ],
+      "seed_tickers": [
+        {
+          "name": "Invesco S&P 500 UCITS ETF Acc",
+          "ticker": "SPXS.SW"
+        },
+        {
+          "name": "iShares Core S&P 500 UCITS ETF Acc",
+          "ticker": "CSSPX.SW"
+        },
+        {
+          "name": "SPDR S&P 500 UCITS ETF",
+          "ticker": "SPYL.SW"
+        },
+        {
+          "name": "Vanguard S&P 500 UCITS ETF Dist",
+          "ticker": "VUSA.SW"
+        },
+        {
+          "name": "iShares S&P 500 Swap UCITS ETF",
+          "ticker": "I500.SW"
+        }
+      ],
+      "top_n": 3,
+      "weight": 0.35
+    },
+    {
+      "asset_type": "ETF",
+      "include_patterns": [
+        "ex-usa",
+        "ex usa",
+        "ex-us",
+        "world ex"
+      ],
+      "key": "developed_ex_us",
+      "name": "Developed ex-US",
+      "queries": [
+        "MSCI World ex USA UCITS ETF SIX",
+        "World ex-USA UCITS ETF SW"
+      ],
+      "seed_tickers": [
+        {
+          "ticker": "EXUS.SW",
+          "name": "Xtrackers MSCI World ex USA UCITS ETF"
+        },
+        {
+          "ticker": "WEXU.DE",
+          "name": "Amundi MSCI World Ex USA UCITS ETF Acc (Xetra)"
+        },
+        {
+          "ticker": "EXUS.DE",
+          "name": "Xtrackers MSCI World ex USA UCITS ETF (Xetra)"
+        }
+      ],
+      "top_n": 3,
+      "weight": 0.15
+    },
+    {
+      "asset_type": "ETF",
+      "include_patterns": [
+        "emerging",
+        "em imi",
+        "msci em"
+      ],
+      "key": "emerging",
+      "name": "Emerging Markets",
+      "queries": [
+        "MSCI Emerging Markets IMI UCITS ETF SIX",
+        "FTSE Emerging Markets UCITS ETF SW"
+      ],
+      "seed_tickers": [
+        {
+          "name": "iShares Core MSCI EM IMI UCITS ETF Acc",
+          "ticker": "EIMI.SW"
+        },
+        {
+          "name": "Vanguard FTSE Emerging Markets UCITS ETF Acc",
+          "ticker": "VFEA.SW"
+        },
+        {
+          "name": "iShares Core MSCI EM IMI UCITS ETF Acc (Xetra)",
+          "ticker": "IS3N.DE"
+        }
+      ],
+      "top_n": 3,
+      "weight": 0.1
+    },
+    {
+      "asset_type": "ETF",
+      "include_patterns": [
+        "spi",
+        "smi",
+        "swiss"
+      ],
+      "key": "swiss",
+      "name": "Swiss Home Bias",
+      "queries": [
+        "Core SPI ETF SIX CHF",
+        "SMI UCITS ETF SIX"
+      ],
+      "seed_tickers": [
+        {
+          "name": "iShares Core SPI ETF (CH)",
+          "ticker": "CHSPI.SW"
+        },
+        {
+          "name": "iShares SMI ETF (CH)",
+          "ticker": "CSSMI.SW"
+        }
+      ],
+      "top_n": 3,
+      "weight": 0.1
+    },
+    {
+      "asset_type": "ETF",
+      "include_patterns": [
+        "nasdaq"
+      ],
+      "key": "nasdaq_tech",
+      "name": "Nasdaq / Tech Growth",
+      "queries": [
+        "Nasdaq 100 UCITS ETF SIX",
+        "EQQQ UCITS ETF SW"
+      ],
+      "seed_tickers": [
+        {
+          "name": "Invesco EQQQ Nasdaq-100 UCITS ETF",
+          "ticker": "EQQQ.SW"
+        },
+        {
+          "name": "iShares Nasdaq 100 UCITS ETF Acc (Xetra)",
+          "ticker": "SXRV.DE"
+        },
+        {
+          "name": "iShares Nasdaq 100 UCITS ETF Acc (London)",
+          "ticker": "CNDX.L"
+        }
+      ],
+      "top_n": 3,
+      "weight": 0.1
+    },
+    {
+      "asset_type": "ETF",
+      "include_patterns": [
+        "quality",
+        "dividend",
+        "small cap"
+      ],
+      "key": "quality_dividend_small",
+      "name": "Quality / Dividend / Small-Cap",
+      "queries": [
+        "MSCI World Quality UCITS ETF SIX",
+        "FTSE All-World High Dividend UCITS ETF SW",
+        "MSCI World Small Cap UCITS ETF"
+      ],
+      "seed_tickers": [
+        {
+          "name": "iShares Edge MSCI World Quality Factor UCITS ETF",
+          "ticker": "IWQU.SW"
+        },
+        {
+          "name": "Vanguard FTSE All-World High Dividend Yield UCITS ETF",
+          "ticker": "VHYL.SW"
+        },
+        {
+          "name": "iShares MSCI World Small Cap UCITS ETF (London)",
+          "ticker": "WSML.L"
+        }
+      ],
+      "top_n": 3,
+      "weight": 0.05
+    },
+    {
+      "asset_type": "ETF",
+      "include_patterns": [
+        "india"
+      ],
+      "key": "india",
+      "name": "India Growth",
+      "queries": [
+        "FTSE India UCITS ETF SIX",
+        "MSCI India UCITS ETF SW"
+      ],
+      "seed_tickers": [
+        {
+          "name": "Franklin FTSE India UCITS ETF",
+          "ticker": "FLXI.SW"
+        },
+        {
+          "name": "iShares MSCI India UCITS ETF (Xetra)",
+          "ticker": "QDV5.DE"
+        },
+        {
+          "name": "iShares MSCI India UCITS ETF (London)",
+          "ticker": "IIND.L"
+        }
+      ],
+      "top_n": 3,
+      "weight": 0.1
+    },
+    {
+      "asset_type": "ETF",
+      "include_patterns": [
+        "semiconductor",
+        "artificial intelligence",
+        "ai & big data"
+      ],
+      "key": "ai_semiconductor",
+      "name": "AI / Semiconductor Theme",
+      "queries": [
+        "Semiconductor UCITS ETF",
+        "Artificial Intelligence UCITS ETF SIX"
+      ],
+      "seed_tickers": [
+        {
+          "name": "VanEck Semiconductor UCITS ETF (Xetra)",
+          "ticker": "VVSM.DE"
+        },
+        {
+          "name": "Xtrackers Artificial Intelligence & Big Data UCITS ETF",
+          "ticker": "XAIX.SW"
+        },
+        {
+          "name": "L&G Artificial Intelligence UCITS ETF",
+          "ticker": "AIAI.SW"
+        },
+        {
+          "name": "VanEck Semiconductor UCITS ETF (London)",
+          "ticker": "SMH.L"
+        }
+      ],
+      "top_n": 3,
+      "weight": 0.05
+    },
+    {
+      "asset_type": "Stock",
+      "include_patterns": [],
+      "key": "quality_growth_stocks",
+      "name": "Quality-Growth Stocks (watchlist)",
+      "queries": [],
+      "seed_tickers": [
+        {
+          "name": "Nestlé",
+          "ticker": "NESN.SW"
+        },
+        {
+          "name": "Roche",
+          "ticker": "RO.SW"
+        },
+        {
+          "name": "Novartis",
+          "ticker": "NOVN.SW"
+        },
+        {
+          "name": "Lonza",
+          "ticker": "LONN.SW"
+        },
+        {
+          "name": "Richemont",
+          "ticker": "CFR.SW"
+        },
+        {
+          "name": "ABB",
+          "ticker": "ABBN.SW"
+        },
+        {
+          "name": "ASML",
+          "ticker": "ASML.AS"
+        },
+        {
+          "name": "SAP",
+          "ticker": "SAP.DE"
+        },
+        {
+          "name": "Microsoft",
+          "ticker": "MSFT"
+        },
+        {
+          "name": "Apple",
+          "ticker": "AAPL"
+        },
+        {
+          "name": "NVIDIA",
+          "ticker": "NVDA"
+        },
+        {
+          "name": "Alphabet",
+          "ticker": "GOOGL"
+        },
+        {
+          "name": "Amazon",
+          "ticker": "AMZN"
+        },
+        {
+          "name": "Reliance Industries",
+          "ticker": "RELIANCE.NS"
+        },
+        {
+          "name": "Tata Consultancy Services",
+          "ticker": "TCS.NS"
+        },
+        {
+          "name": "HDFC Bank",
+          "ticker": "HDFCBANK.NS"
+        },
+        {
+          "name": "Infosys",
+          "ticker": "INFY.NS"
+        },
+        {
+          "name": "Titan Company",
+          "ticker": "TITAN.NS"
+        }
+      ],
+      "top_n": 12,
+      "weight": 0.0
+    }
+  ],
+  "venue": {
+    "allowed_suffixes": [
+      ".SW",
+      ".DE",
+      ".L",
+      ".AS"
+    ],
+    "exchanges": [
+      "EBS",
+      "SWX",
+      "SIX"
+    ],
+    "suffix": ".SW"
+  },
+  "version": 2
 }
