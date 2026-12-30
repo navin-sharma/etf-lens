@@ -1,5 +1,13 @@
 [
   {
+    "snapshot_id": "20261230T231402Z",
+    "event": "scan",
+    "row_count": 35,
+    "sha256": "993c76a438204831",
+    "file": "history/snapshots/scan_20261230T231402Z.csv",
+    "public_file": "history/snapshots/scan_20261230T231402Z.csv"
+  },
+  {
     "snapshot_id": "20261229T230150Z",
     "event": "scan",
     "row_count": 35,
